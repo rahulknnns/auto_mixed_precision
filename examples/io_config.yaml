@@ -1,0 +1,4 @@
+paddle_det:
+  data_dir: /workspace/python/auto_mixed_precision/examples
+  calib_list: /workspace/python/auto_mixed_precision/examples/calib_list.txt
+  mse_list: /workspace/python/auto_mixed_precision/examples/mse_list.txt
