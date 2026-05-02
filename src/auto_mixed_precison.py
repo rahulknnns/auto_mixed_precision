@@ -11,6 +11,7 @@ import tqdm
 import onnxruntime as ort
 from collections import deque
 import copy
+import onnx_graphsurgeon as gs
 
 def forward_pass_callback(sim_model,data_loader):
     for data in tqdm.tqdm(enumerate(data_loader),desc="Computing encodings... ", unit="frames"):
@@ -31,14 +32,28 @@ class AutoMixedPrecison():
         model = onnx.load(onnx_path)
         fold_all_batch_norms_to_weight(model)
         self.model = copy.deepcopy(model)
+        self.graph = gs.import_onnx(model)
+        self.graph.fold_constants()
+        self.graph.cleanup().toposort()
         self.sim_model = QuantizationSimModel(model=model,config_file=aimet_config,
                                               param_type=f'int{param_bw}',
                                               activation_type=f'int{activation_bw}',
                                               quant_scheme="min_max")
         self.io_config = io_config
         self.group_nodes = group_nodes
-        self.groups = []
+        self.groups = dict()
+        self.node_group_mapping = dict()
         self.outputs = []
+        self.sensitivity = dict()
+        self.disabled_quantizers = []
+        param_quantizers, activation_quantizers = self.sim_model.get_all_quantizers()
+        # store already disabled quantizers this should be untouched during analysis
+        for quantizer in activation_quantizers:
+            if quantizer.enabled is False:
+                self.disabled_quantizers.append(quantizer)
+        for quantizer in param_quantizers:
+            if quantizer.enabled is False:
+                self.disabled_quantizers.append(quantizer)
         for output in model.graph.output:
             self.outputs.append(output.name)
         self.fp32_session = ort.InferenceSession(onnx_path,providers=['CUDAExecutionProvider'])
@@ -48,11 +63,98 @@ class AutoMixedPrecison():
                                  list_path=self.io_config["mse_list"])
         self.calib_loader = DataLoader(calib_dataset,1)
         self.mse_loader = DataLoader(mse_dataset,1)
+        self.transparent_ops = [ 'Clip','Relu','Concat','Transpose','Reshape','Slice',['Conv','BatchNormalization'],['ConvTranspose','BatchNormalization']]
         if self.group_nodes:
             self.groups = self.organize_nodes_to_groups()
 
+    def _get_input_nodes(self,node: gs.Node):
+        """
+        Retrieves all unique nodes that supply input tensors to the given node.
+        """
+        input_nodes = []
+        
+        # 1. Iterate through all Tensors coming into the given node
+        for tensor in node.inputs:
+            
+            # 2. Iterate through all Nodes that produce this Tensor
+            for producer_node in tensor.inputs:
+                
+                # 3. Add to our list (checking for duplicates just in case)
+                if producer_node not in input_nodes:
+                    input_nodes.append(producer_node)
+                    
+        return input_nodes
+    
+    def _get_output_nodes(self,node: gs.Node):
+        """
+        Retrieves all unique nodes that consume the output tensors of the given node.
+        """
+        output_nodes = []
+        
+        # 1. Iterate through all Tensors produced by the given node
+        for tensor in node.outputs:
+            
+            # 2. Iterate through all Nodes that consume this Tensor
+            for consumer_node in tensor.outputs:
+                
+                # 3. Add to our list (checking for duplicates just in case)
+                if consumer_node not in output_nodes:
+                    output_nodes.append(consumer_node)
+                    
+        return output_nodes
+    
+    def _merge_groups(self,group_id_a , group_id_b):
+        if group_id_a > group_id_b:
+            group_id_a, group_id_b = group_id_b, group_id_a
+        if group_id_a != group_id_b:
+            group_a = self.groups[group_id_a]
+            group_b = self.groups[group_id_b]
+            merged_group = group_a + group_b
+            self.groups[group_id_a] = merged_group
+            del self.groups[group_id_b]
+            for node in merged_group:
+                self.node_group_mapping[node] = group_id_a
+        return group_id_a
+            
+
     def organize_nodes_to_groups(self):
-        raise RuntimeError("Grouping nodes not implemented yet")
+        queue = deque()
+        group_counter = 0
+        for node in self.graph.nodes:
+            group_id = self.node_group_mapping.get(node.name,None)
+            if group_id is None:
+                group_id = group_counter
+                group_counter += 1
+                self.node_group_mapping[node.name] = group_id
+                self.groups[group_id] = [node.name]
+                queue.append(node)
+            while queue:
+                current_node = queue.popleft()
+                current_node_id = self.node_group_mapping[current_node.name]
+                current_node_type = current_node.op
+                output_nodes = self._get_output_nodes(current_node)
+                for output_node in output_nodes:
+                    output_node_id = self.node_group_mapping.get(output_node.name,None)
+                    output_node_type = output_node.op
+                    if output_node_type in self.transparent_ops or [current_node_type,output_node_type] in self.transparent_ops:
+                        if output_node_id is None:
+                            output_node_id = current_node_id
+                            self.node_group_mapping[output_node.name] = output_node_id
+                            self.groups[output_node_id].append(output_node.name)
+                        else:
+                            current_node_id = self._merge_groups(output_node_id,current_node_id)
+                        queue.append(output_node)
+                    input_nodes = self._get_input_nodes(output_node)
+                    for input_node in input_nodes:
+                        input_node_id = self.node_group_mapping.get(input_node.name,None)
+                        if input_node_id is None:
+                            input_node_id = current_node_id
+                            self.node_group_mapping[input_node.name] = input_node_id 
+                            self.groups[input_node_id].append(input_node.name)
+                        else:
+                            current_node_id = self._merge_groups(input_node_id,current_node_id)
+        return self.groups
+
         
     def switch_quantizers_op(self,ops:list | str,enable:bool = True,quantizer_type:str = "activation"):
         if ops == "all":
@@ -90,29 +192,21 @@ class AutoMixedPrecison():
 
     def analyze_model(self,progress_callback=None):
         self.sim_model.compute_encodings(forward_pass_callback,self.calib_loader)
-        self.disabled_quantizers = []
-        param_quantizers, activation_quantizers = self.sim_model.get_all_quantizers()
-        # store already disabled quantizers this should be untouched during analysis
-        for quantizer in activation_quantizers:
-            if quantizer.enabled is False:
-                self.disabled_quantizers.append(quantizer)
-        for quantizer in param_quantizers:
-            if quantizer.enabled is False:
-                self.disabled_quantizers.append(quantizer)
-        
-        self.sensitivity = dict()
-        
         param_sensitivity,act_sensitivity = self.get_ops_sensitivity("all")
         self.sensitivity["all"] = {"param_sensitivity":param_sensitivity,"act_sensitivity":act_sensitivity}
+        sim_model_ops = self.sim_model.connected_graph._ops
         if self.group_nodes:
-            for group in tqdm.tqdm(self.groups,desc="Computing MSE... ", unit="groups"):
-                param_sensitivity,act_sensitivity = self.get_ops_sensitivity(group)
+            for group in tqdm.tqdm(self.groups.values(),desc="Computing MSE... ", unit="groups"):
+                op_group = []
                 for op in group:
-                    self.sensitivity[op.name] = {"param_sensitivity":param_sensitivity,"act_sensitivity":act_sensitivity}
+                    op_group.append(sim_model_ops[op])
+                param_sensitivity,act_sensitivity = self.get_ops_sensitivity(op_group)
+                for op in op_group:
+                    self.sensitivity[op.name] = {"param_sensitivity":param_sensitivity,"act_sensitivity":act_sensitivity,"group_id":self.node_group_mapping[op.name]}
         else: 
             for op in tqdm.tqdm(self.sim_model.connected_graph.ordered_ops,desc="Computing MSE... ", unit="ops"):
                 param_sensitivity,act_sensitivity = self.get_ops_sensitivity([op])
-                self.sensitivity[op.name] = {"param_sensitivity":param_sensitivity,"act_sensitivity":act_sensitivity}
+                self.sensitivity[op.name] = {"param_sensitivity":param_sensitivity,"act_sensitivity":act_sensitivity,"group_id":None}
         return self.sensitivity
 
 
